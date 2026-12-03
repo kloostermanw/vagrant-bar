@@ -1,5 +1,11 @@
 #!/bin/bash
 # Build a release VagrantBar.app and package it into a drag-to-Applications .dmg.
+# The app is signed with a Developer ID and the disk image is notarized, so
+# Gatekeeper opens it without a warning. Notarization uses a notarytool keychain
+# profile; create it once with:
+#   xcrun notarytool store-credentials vagrantbar-notary --apple-id <id> --team-id <team>
+# Set VAGRANTBAR_NOTARY_PROFILE to use another profile name, or
+# VAGRANTBAR_SIGN_IDENTITY=- to package an ad hoc signed, un-notarized image.
 # Usage: scripts/make-dmg.sh
 set -euo pipefail
 
@@ -15,11 +21,25 @@ swift test >/dev/null
 scripts/build-app.sh release >/dev/null
 [ -d "$APP_PATH" ] || { echo "build failed: $APP_PATH missing" >&2; exit 1; }
 
-# Ad hoc is enough, but an unsigned bundle is treated as damaged by Gatekeeper
-# on Apple Silicon, so refuse to ship one.
 echo "==> Checking the signature"
 codesign --verify --deep --strict "$APP_PATH" \
   || { echo "refusing to package an unsigned app: check scripts/build-app.sh" >&2; exit 1; }
+
+# An ad hoc signed app loses its permissions on every update and is blocked by
+# Gatekeeper, so only ship one when that was asked for explicitly.
+NOTARIZE=1
+# Read the signature once: piping codesign into `grep -q` trips pipefail.
+SIGN_IDENTITY="$(codesign -dvv "$APP_PATH" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p')"
+if [ -n "$SIGN_IDENTITY" ]; then
+  :
+elif [ "${VAGRANTBAR_SIGN_IDENTITY:-}" = "-" ]; then
+  NOTARIZE=0
+  echo "warning: packaging an ad hoc signed app; the image will not be notarized" >&2
+else
+  echo "refusing to package an app without a Developer ID signature:" >&2
+  echo "install a Developer ID Application certificate, or set VAGRANTBAR_SIGN_IDENTITY=-" >&2
+  exit 1
+fi
 
 echo "==> Staging disk-image contents"
 STAGING="$(mktemp -d)"
@@ -46,6 +66,27 @@ else
     -format UDZO \
     -ov \
     "$DMG_OUT" >/dev/null
+fi
+
+if [ "$NOTARIZE" = 1 ]; then
+  PROFILE="${VAGRANTBAR_NOTARY_PROFILE:-vagrantbar-notary}"
+
+  echo "==> Signing $DMG_OUT"
+  codesign --force --timestamp -s "$SIGN_IDENTITY" "$DMG_OUT"
+
+  echo "==> Notarizing (this takes a few minutes)"
+  # notarytool exits 0 even when Apple rejects the upload, so read the status.
+  result="$(xcrun notarytool submit "$DMG_OUT" --keychain-profile "$PROFILE" --wait 2>&1)" \
+    || { echo "$result" >&2; exit 1; }
+  if ! echo "$result" | grep -q 'status: Accepted'; then
+    echo "$result" >&2
+    id="$(echo "$result" | sed -n 's/^ *id: //p' | head -n 1)"
+    echo "notarization failed; details: xcrun notarytool log $id --keychain-profile $PROFILE" >&2
+    exit 1
+  fi
+
+  echo "==> Stapling the notarization ticket"
+  xcrun stapler staple "$DMG_OUT" >/dev/null
 fi
 
 echo "==> Done: $(pwd)/$DMG_OUT"
