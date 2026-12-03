@@ -1,3 +1,4 @@
 .build/
 VagrantBar.app/
 *.dmg
+.swiftpm/
