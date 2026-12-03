@@ -1,7 +1,15 @@
 #!/bin/bash
 # Build VagrantBar with SwiftPM and wrap the binary into VagrantBar.app
-# (menu-bar only, ad-hoc signed). The version comes from the VERSION file.
+# (menu-bar only). The version comes from the VERSION file.
 # Usage: scripts/build-app.sh [debug|release]   (defaults to release)
+#
+# Signing: macOS ties the permissions a user grants (Automation, administering the
+# computer, ...) to the signature. An ad hoc signature changes with every build, so
+# every build asks again; a Developer ID signature keeps them.
+#   VAGRANTBAR_SIGN_IDENTITY unset  the first "Developer ID Application" identity in
+#                                   the keychain, else ad hoc
+#   VAGRANTBAR_SIGN_IDENTITY=-      ad hoc
+#   VAGRANTBAR_SIGN_IDENTITY=<id>   that identity (name or SHA-1)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -45,6 +53,28 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> Signing (ad hoc)"
-codesign --force -s - "$APP"
+IDENTITY="${VAGRANTBAR_SIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ]; then
+  IDENTITY="$(security find-identity -v -p codesigning \
+    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$IDENTITY" ]; then
+    IDENTITY="-"
+    echo "warning: no Developer ID Application identity found, signing ad hoc:" >&2
+    echo "         macOS will ask for the app's permissions again after every build" >&2
+  fi
+fi
+
+if [ "$IDENTITY" = "-" ]; then
+  echo "==> Signing (ad hoc)"
+  codesign --force -s - "$APP"
+else
+  echo "==> Signing ($IDENTITY)"
+  # Notarization needs the hardened runtime and a secure timestamp; the timestamp
+  # needs the network, so debug builds skip it.
+  TIMESTAMP="--timestamp"
+  [ "$CONFIGURATION" = "release" ] || TIMESTAMP="--timestamp=none"
+  codesign --force --options runtime "$TIMESTAMP" \
+    --entitlements Resources/VagrantBar.entitlements \
+    -s "$IDENTITY" "$APP"
+fi
 echo "==> Done: $(pwd)/$APP"
