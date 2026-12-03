@@ -62,7 +62,7 @@ final class LogWindowController: NSWindowController, NSWindowDelegate {
         commandLabel.stringValue = log.command
         statusLabel.stringValue = "Started \(Self.timeFormatter.string(from: log.startedAt)) — \(log.statusDescription)"
         statusLabel.textColor = switch log.status {
-        case .running, .exited(0), .stopped: .secondaryLabelColor
+        case .queued, .running, .exited(0), .stopped: .secondaryLabelColor
         default: .systemRed
         }
 
@@ -86,7 +86,9 @@ final class LogWindowController: NSWindowController, NSWindowDelegate {
         }
 
         let running = log.status == .running
-        [plainField, secureField, hideTyping, sendButton, stopButton].forEach { $0.isEnabled = running }
+        [plainField, secureField, hideTyping, sendButton].forEach { $0.isEnabled = running }
+        // A queued command can be stopped too: that takes it out of the queue.
+        stopButton.isEnabled = running || log.status == .queued
         if !running { setPrompt(nil) }
     }
 

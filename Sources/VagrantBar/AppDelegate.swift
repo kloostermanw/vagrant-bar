@@ -28,6 +28,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var stoppedByUser: Set<String> = []
     /// Fires when an action's output has been quiet long enough to check for a prompt.
     private var promptTimers: [String: Timer] = [:]
+    /// Lets one `up`/`reload` at a time pick and claim its forwarded ports: machines doing
+    /// that together pick the same free port, and VMware refuses the second.
+    private var startQueue = StartQueue<String>()
+    /// Actions waiting for their turn in `startQueue`, per machine id.
+    private var queued: [String: Action] = [:]
+    /// Output so far of the action holding the turn, watched for the ports being claimed.
+    private var claimOutput: [String: String] = [:]
 
     /// Identifies a custom command menu item: which command, on which machine.
     private struct CustomCommandRef {
@@ -307,24 +314,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         run([command, machine.id], title: "vagrant \(command)", on: machine)
     }
 
+    /// An action on a machine, from the click that asked for it until it has run.
+    private struct Action {
+        let arguments: [String]
+        let title: String
+        let machine: VagrantMachine
+        /// Set on the second attempt after a failure the app recovers from, so it retries only once.
+        var isRetry = false
+    }
+
     /// Runs `vagrant <arguments>` for `machine` in the background on a pseudo-terminal,
     /// logging its output and showing an alert on failure. When the command stops on a
     /// prompt (sudo's password for NFS exports, ...), the log window opens to answer it.
     private func run(_ arguments: [String], title: String, on machine: VagrantMachine) {
+        let command = (["vagrant"] + arguments).map(Self.displayArgument).joined(separator: " ")
+        enqueue(Action(arguments: arguments, title: title, machine: machine), log: ActionLog(command: command))
+    }
+
+    /// Starts `action`, or makes it wait when another machine is still claiming its ports.
+    private func enqueue(_ action: Action, log: ActionLog) {
+        let id = action.machine.id
+        var log = log
+        if VagrantClient.claimsForwardedPorts(action.arguments), !startQueue.enter(id) {
+            let holder = startQueue.holder.flatMap { holder in machines.first { $0.id == holder }?.name }
+            log.status = .queued
+            log.append("VagrantBar: waiting for \(holder ?? "another machine") to claim its ports, "
+                + "so both don't pick the same one.\n")
+            queued[id] = action
+            busyMachines.insert(id)
+            setLog(log, for: id)
+            updateIcon()
+            return
+        }
+        start(action, log: log)
+    }
+
+    /// `id` no longer needs its turn in the start queue; starts the next machine waiting.
+    private func leaveStartQueue(_ id: String) {
+        claimOutput[id] = nil
+        guard let next = startQueue.leave(id), let action = queued.removeValue(forKey: next),
+              let log = logs[next] else { return }
+        start(action, log: log)
+    }
+
+    private func start(_ action: Action, log: ActionLog) {
+        let machine = action.machine
+        let title = action.title
         let id = machine.id
-        var log = ActionLog(command: (["vagrant"] + arguments).map(Self.displayArgument).joined(separator: " "))
+        var log = log
         let runner: PTYRunner
         do {
-            runner = try client.interactiveRunner(arguments, in: machine.home)
+            runner = try client.interactiveRunner(action.arguments, in: machine.home)
         } catch {
             log.status = .couldNotStart(error.localizedDescription)
+            busyMachines.remove(id)
             setLog(log, for: id)
+            updateIcon()
+            leaveStartQueue(id)
             showError(title: "\(title) failed for \(machine.name)", message: error.localizedDescription)
             return
         }
+        log.status = .running
         setLog(log, for: id)
         runners[id] = runner
         busyMachines.insert(id)
+        if startQueue.holder == id { claimOutput[id] = "" }
         updateIcon()
 
         // Actions run off the refresh queue so long `up`s don't block status updates.
@@ -349,19 +403,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.logs[id]?.status = .couldNotStart(error.localizedDescription)
                 }
                 if let log = self.logs[id] { self.logWindows[id]?.update(log) }
+                self.leaveStartQueue(id)
 
                 switch result {
                 case _ where stopped:
                     break
                 case .success(let r) where r.status != 0:
-                    if VagrantClient.isMachineLockedError(r.stdout) {
-                        self.showError(title: "\(machine.name) is busy",
-                                       message: "Another Vagrant command is still working on this machine. Try again when it finishes.")
-                        break
+                    let failure = KnownFailure.detect(in: r.stdout)
+                    if let failure, failure.recoversByRetrying, !action.isRetry, var log = self.logs[id] {
+                        log.append("\nVagrantBar: \(failure.explanation) Trying again…\n\n")
+                        var retry = action
+                        retry.isRetry = true
+                        self.enqueue(retry, log: log)
+                    } else if failure == .machineLocked {
+                        self.showError(title: "\(machine.name) is busy", message: failure!.explanation)
+                    } else if let failure {
+                        self.showError(title: "\(title) failed for \(machine.name)",
+                                       message: failure.explanation, logFor: id)
+                    } else {
+                        self.showError(title: "\(title) failed for \(machine.name)",
+                                       message: VagrantClient.tail(self.logs[id]?.text ?? r.stdout),
+                                       logFor: id)
                     }
-                    self.showError(title: "\(title) failed for \(machine.name)",
-                                   message: VagrantClient.tail(self.logs[id]?.text ?? r.stdout),
-                                   logFor: id)
                 case .failure(let error):
                     self.showError(title: "\(title) failed for \(machine.name)",
                                    message: error.localizedDescription)
@@ -384,6 +447,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func received(_ chunk: String, for id: String) {
         guard logs[id] != nil else { return }
         logs[id]?.append(chunk)
+        if let output = claimOutput[id] {
+            claimOutput[id] = output + chunk
+            if VagrantClient.hasClaimedForwardedPorts(output + chunk) { leaveStartQueue(id) }
+        }
         logWindows[id]?.update(logs[id]!)
         // A prompt is a line that stays unfinished: check once the output has gone quiet.
         promptTimers[id]?.invalidate()
@@ -411,7 +478,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = LogWindowController(machineName: name)
         window.onSend = { [weak self] text in self?.runners[id]?.send(text + "\n") }
         window.onStop = { [weak self] in
-            guard let self, let runner = self.runners[id] else { return }
+            guard let self else { return }
+            if self.queued.removeValue(forKey: id) != nil {
+                // Not started yet: take it out of the queue.
+                self.leaveStartQueue(id)
+                self.busyMachines.remove(id)
+                self.logs[id]?.status = .stopped
+                if let log = self.logs[id] { self.setLog(log, for: id) }
+                self.updateIcon()
+                return
+            }
+            guard let runner = self.runners[id] else { return }
             self.stoppedByUser.insert(id)
             runner.terminate()
         }

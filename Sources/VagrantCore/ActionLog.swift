@@ -4,6 +4,8 @@ import Foundation
 /// cleaned up from raw terminal output into plain text.
 public struct ActionLog: Equatable, Sendable {
     public enum Status: Equatable, Sendable {
+        /// Waiting for another machine to finish starting before this command runs.
+        case queued
         case running
         case exited(Int32)
         /// The user stopped the command from the log window.
@@ -25,6 +27,7 @@ public struct ActionLog: Equatable, Sendable {
 
     public var statusDescription: String {
         switch status {
+        case .queued: return "Waiting for its turn"
         case .running: return "Running"
         case .exited(0): return "Finished"
         case .exited(let code): return "Failed (exit status \(code))"
